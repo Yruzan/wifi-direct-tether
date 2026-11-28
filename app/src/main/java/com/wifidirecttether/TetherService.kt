@@ -197,7 +197,7 @@ class TetherService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Wi-Fi Direct Tether Aktif")
             .setContentText(text)
-            .setSmallIcon(android.R.drawable.stat_sys_tether_wifi)
+            .setSmallIcon(R.drawable.ic_tether)
             .setOngoing(true)
             .build()
     }
