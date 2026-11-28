@@ -32,9 +32,13 @@ object RootRouteManager {
 
     private suspend fun runSuCommands(commands: List<String>): CommandResult =
         withContext(Dispatchers.IO) {
+            val suBinary = listOf("su", "/system/bin/su", "/system/xbin/su", "/sbin/su", "/vendor/bin/su")
+                .firstOrNull { path ->
+                    path == "su" || java.io.File(path).exists()
+                } ?: "su"
             try {
                 val script = commands.joinToString("; ")
-                val process = ProcessBuilder("su", "-c", script)
+                val process = ProcessBuilder(suBinary, "-c", script)
                     .redirectErrorStream(true)
                     .start()
                 val output = process.inputStream.bufferedReader().readText().trim()

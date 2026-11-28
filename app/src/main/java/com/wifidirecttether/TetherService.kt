@@ -16,6 +16,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -124,23 +125,37 @@ class TetherService : Service() {
         manager.createGroup(channel, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 appendLog("Grup Wi-Fi Direct dibuat. Mengambil info SSID...")
-                manager.requestGroupInfo(channel) { group ->
-                    if (group != null) {
-                        _state.value = _state.value.copy(
-                            ssid = group.networkName ?: "-",
-                            passphrase = group.passphrase ?: "-"
-                        )
-                        appendLog("SSID: ${group.networkName} | IP Proxy: 192.168.49.1:8080")
-                    } else {
-                        appendLog("Grup aktif, coba hubungkan HP B ke Wi-Fi Direct.")
-                    }
-                }
+                fetchGroupInfoWithRetry(manager, channel, attempt = 1)
             }
 
             override fun onFailure(reason: Int) {
                 appendLog("Gagal membuat grup Wi-Fi Direct (kode: $reason). Pastikan Wi-Fi & Lokasi aktif.")
             }
         })
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun fetchGroupInfoWithRetry(
+        manager: WifiP2pManager,
+        channel: WifiP2pManager.Channel,
+        attempt: Int
+    ) {
+        if (!_state.value.isRunning) return
+        manager.requestGroupInfo(channel) { group ->
+            if (group != null && !group.networkName.isNullOrEmpty()) {
+                val ssid = group.networkName ?: "-"
+                val pass = group.passphrase ?: "-"
+                _state.value = _state.value.copy(ssid = ssid, passphrase = pass)
+                appendLog("SSID: $ssid | Password: $pass | Proxy: 192.168.49.1:8080")
+            } else if (attempt < 10) {
+                serviceScope.launch {
+                    delay(500)
+                    fetchGroupInfoWithRetry(manager, channel, attempt + 1)
+                }
+            } else {
+                appendLog("Grup aktif, tetapi SSID belum terbaca. Coba cek di menu Wi-Fi Direct HP A.")
+            }
+        }
     }
 
     @SuppressLint("MissingPermission")
