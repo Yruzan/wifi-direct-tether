@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -11,12 +12,15 @@ import java.net.Socket
 import java.net.URI
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Server HTTP & HTTPS (CONNECT) Proxy performa tinggi untuk meneruskan koneksi dari HP B.
+ * Server HTTP & HTTPS (CONNECT) Proxy performa tinggi & aman untuk meneruskan koneksi dari HP B.
  * - Menggunakan CachedThreadPool (tidak mentok di batas 64 thread Dispatchers.IO).
  * - Mengaktifkan TCP_NODELAY untuk memangkas latency/lag.
- * - Menggunakan half-close (shutdownOutput) agar koneksi tidak menggantung.
+ * - Memprioritaskan IPv4 + fallback multi-IP agar tidak macet di VPN IPv4-only.
+ * - Hanya mengizinkan klien dari subnet Wi-Fi Direct (192.168.49.0/24) dan loopback.
+ * - Memblokir target loopback/lokal untuk mencegah SSRF.
  */
 class HttpProxyServer(
     private val port: Int = 8080,
@@ -26,10 +30,14 @@ class HttpProxyServer(
     private var running = false
     private var serverSocket: ServerSocket? = null
     private var executor: ExecutorService? = null
+    private val successLogCount = AtomicInteger(0)
+    private val errorLogCount = AtomicInteger(0)
 
     fun start() {
         if (running) return
         running = true
+        successLogCount.set(0)
+        errorLogCount.set(0)
 
         val pool = Executors.newCachedThreadPool()
         executor = pool
@@ -44,7 +52,9 @@ class HttpProxyServer(
             while (running && !server.isClosed) {
                 try {
                     val client = server.accept()
-                    if (!isAllowedClient(client.inetAddress)) {
+                    val remoteAddr = client.inetAddress
+                    if (!isAllowedClient(remoteAddr)) {
+                        onLog("Klien ditolak: ${remoteAddr?.hostAddress}")
                         try {
                             client.close()
                         } catch (_: Exception) {
@@ -120,24 +130,28 @@ class HttpProxyServer(
         }
 
         try {
-            val safeTarget = resolveSafeTarget(host, targetPort)
-            Socket().use { upstream ->
-                upstream.tcpNoDelay = true
-                upstream.soTimeout = 60_000
-                upstream.connect(safeTarget, 15_000)
-
+            connectSafeTarget(host, targetPort).use { upstream ->
+                if (successLogCount.incrementAndGet() <= 5) {
+                    onLog("OK -> $host:$targetPort")
+                }
                 clientOut.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
                 clientOut.flush()
 
                 relayBidirectional(clientSocket, clientIn, clientOut, upstream)
             }
-        } catch (_: SecurityException) {
+        } catch (e: SecurityException) {
+            if (errorLogCount.incrementAndGet() <= 10) {
+                onLog("Diblokir -> $host:$targetPort (${e.message})")
+            }
             try {
                 clientOut.write("HTTP/1.1 403 Forbidden\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
                 clientOut.flush()
             } catch (_: Exception) {
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            if (errorLogCount.incrementAndGet() <= 10) {
+                onLog("Gagal -> $host:$targetPort (${e.javaClass.simpleName}: ${e.message})")
+            }
             try {
                 clientOut.write("HTTP/1.1 502 Bad Gateway\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
                 clientOut.flush()
@@ -192,31 +206,60 @@ class HttpProxyServer(
         }
 
         try {
-            val safeTarget = resolveSafeTarget(host, targetPort)
-            Socket().use { upstream ->
-                upstream.tcpNoDelay = true
-                upstream.soTimeout = 60_000
-                upstream.connect(safeTarget, 15_000)
-
+            connectSafeTarget(host, targetPort).use { upstream ->
                 val upOut = upstream.getOutputStream()
                 upOut.write(rebuiltRequest.toByteArray(Charsets.ISO_8859_1))
                 upOut.flush()
 
                 relayBidirectional(clientSocket, clientIn, clientOut, upstream)
             }
-        } catch (_: SecurityException) {
+        } catch (e: SecurityException) {
+            if (errorLogCount.incrementAndGet() <= 10) {
+                onLog("Diblokir -> $host:$targetPort (${e.message})")
+            }
             try {
                 clientOut.write("HTTP/1.1 403 Forbidden\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
                 clientOut.flush()
             } catch (_: Exception) {
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            if (errorLogCount.incrementAndGet() <= 10) {
+                onLog("Gagal -> $host:$targetPort (${e.javaClass.simpleName}: ${e.message})")
+            }
             try {
                 clientOut.write("HTTP/1.1 502 Bad Gateway\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
                 clientOut.flush()
             } catch (_: Exception) {
             }
         }
+    }
+
+    private fun connectSafeTarget(host: String, targetPort: Int): Socket {
+        if (targetPort !in 1..65535) throw SecurityException("Port tidak valid")
+        val allAddresses = InetAddress.getAllByName(host)
+        val allowed = allAddresses.filter { !isBlockedTarget(it) }
+        if (allowed.isEmpty()) throw SecurityException("Alamat lokal diblokir")
+
+        // Prioritaskan IPv4 terlebih dahulu agar tidak menggantung di VPN IPv4-only
+        val ordered = allowed.sortedBy { if (it is Inet4Address) 0 else 1 }.take(4)
+
+        var lastError: Exception? = null
+        for (addr in ordered) {
+            val sock = Socket()
+            try {
+                sock.tcpNoDelay = true
+                sock.soTimeout = 60_000
+                sock.connect(InetSocketAddress(addr, targetPort), 6_000)
+                return sock
+            } catch (e: Exception) {
+                lastError = e
+                try {
+                    sock.close()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        throw lastError ?: RuntimeException("Gagal terhubung ke $host:$targetPort")
     }
 
     private fun relayBidirectional(
@@ -283,22 +326,27 @@ class HttpProxyServer(
     private fun isAllowedClient(address: InetAddress?): Boolean {
         if (address == null) return false
         if (address.isLoopbackAddress) return true
-        if (address is Inet4Address) {
-            val b = address.address
-            val o1 = b[0].toInt() and 0xFF
-            val o2 = b[1].toInt() and 0xFF
-            val o3 = b[2].toInt() and 0xFF
-            if (o1 == 192 && o2 == 168 && o3 == 49) return true
+        val bytes = address.address
+        // IPv4: 192.168.49.x
+        if (bytes.size == 4) {
+            val o1 = bytes[0].toInt() and 0xFF
+            val o2 = bytes[1].toInt() and 0xFF
+            val o3 = bytes[2].toInt() and 0xFF
+            return o1 == 192 && o2 == 168 && o3 == 49
+        }
+        // IPv4-mapped IPv6: ::ffff:192.168.49.x
+        if (address is Inet6Address && bytes.size == 16) {
+            val isMapped = (0..9).all { bytes[it].toInt() == 0 } &&
+                (bytes[10].toInt() and 0xFF) == 0xFF &&
+                (bytes[11].toInt() and 0xFF) == 0xFF
+            if (isMapped) {
+                val o1 = bytes[12].toInt() and 0xFF
+                val o2 = bytes[13].toInt() and 0xFF
+                val o3 = bytes[14].toInt() and 0xFF
+                return o1 == 192 && o2 == 168 && o3 == 49
+            }
         }
         return false
-    }
-
-    private fun resolveSafeTarget(host: String, targetPort: Int): InetSocketAddress {
-        if (targetPort !in 1..65535) throw SecurityException("Invalid port")
-        val addresses = InetAddress.getAllByName(host)
-        val safe = addresses.firstOrNull { addr -> !isBlockedTarget(addr) }
-            ?: throw SecurityException("Blocked target address")
-        return InetSocketAddress(safe, targetPort)
     }
 
     private fun isBlockedTarget(addr: InetAddress): Boolean {
