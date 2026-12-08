@@ -51,7 +51,7 @@ class MainActivity : AppCompatActivity() {
             lifecycleScope.launch {
                 val res = RootRouteManager.disableLanBypass()
                 if (res.success) {
-                    TetherService.appendLog("Rute root (pref 100 & 101) bersih.")
+                    TetherService.appendLog("Rute root (pref 11500 & 11501) bersih.")
                 } else {
                     TetherService.appendLog("Reset rute gagal: ${res.output}")
                 }

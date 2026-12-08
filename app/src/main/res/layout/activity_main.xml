@@ -108,7 +108,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="Reset / Bersihkan Rute Root (pref 100 &amp; 101)" />
+            android:text="Reset / Bersihkan Rute Root (pref 11500 &amp; 11501)" />
 
         <TextView
             android:layout_width="wrap_content"

@@ -16,17 +16,17 @@ object RootRouteManager {
 
     suspend fun enableLanBypass(): CommandResult = runSuCommands(
         listOf(
-            "ip rule del pref 100 2>/dev/null || true",
-            "ip rule del pref 101 2>/dev/null || true",
-            "ip rule add pref 100 to $P2P_SUBNET lookup main",
-            "ip rule add pref 101 from $P2P_SUBNET lookup main"
+            "ip rule del pref 11500 2>/dev/null || true",
+            "ip rule del pref 11501 2>/dev/null || true",
+            "ip rule add pref 11500 iif lo oif p2p0 lookup local_network",
+            "ip rule add pref 11501 to $P2P_SUBNET lookup local_network"
         )
     )
 
     suspend fun disableLanBypass(): CommandResult = runSuCommands(
         listOf(
-            "ip rule del pref 100 2>/dev/null || true",
-            "ip rule del pref 101 2>/dev/null || true"
+            "ip rule del pref 11500 2>/dev/null || true",
+            "ip rule del pref 11501 2>/dev/null || true"
         )
     )
 

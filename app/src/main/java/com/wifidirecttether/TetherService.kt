@@ -7,9 +7,11 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.net.wifi.WifiManager
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -54,6 +56,8 @@ class TetherService : Service() {
     private var p2pChannel: WifiP2pManager.Channel? = null
     private var proxyServer: HttpProxyServer? = null
     private var rootApplied = false
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -83,6 +87,7 @@ class TetherService : Service() {
         if (_state.value.isRunning) return
 
         startForeground(NOTIF_ID, buildNotification("Menjalankan Wi-Fi Direct & Proxy..."))
+        acquireLocks()
         _state.value = _state.value.copy(isRunning = true)
 
         proxyServer = HttpProxyServer(8080) { log -> appendLog(log) }
@@ -100,7 +105,7 @@ class TetherService : Service() {
                 val res = RootRouteManager.enableLanBypass()
                 if (res.success) {
                     rootApplied = true
-                    appendLog("Root bypass LAN aktif (pref 100 & 101 untuk 192.168.49.0/24).")
+                    appendLog("Root bypass LAN aktif (pref 11500 & 11501 untuk local_network).")
                 } else {
                     appendLog("Gagal aktifkan root bypass: ${res.output}")
                 }
@@ -174,7 +179,7 @@ class TetherService : Service() {
                 withContext(NonCancellable) {
                     val res = RootRouteManager.disableLanBypass()
                     if (res.success) {
-                        appendLog("Rute root dibersihkan (pref 100 & 101 dihapus).")
+                        appendLog("Rute root dibersihkan (pref 11500 & 11501 dihapus).")
                     } else {
                         appendLog("Info pembersihan rute: ${res.output}")
                     }
@@ -182,6 +187,8 @@ class TetherService : Service() {
                 }
             }
         }
+
+        releaseLocks()
 
         _state.value = _state.value.copy(
             isRunning = false,
@@ -194,6 +201,46 @@ class TetherService : Service() {
         stopTethering()
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun acquireLocks() {
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm?.createWifiLock(mode, "WifiDirectTether::WifiLock")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (_: Exception) {
+        }
+
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WifiDirectTether::WakeLock")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseLocks() {
+        try {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        } catch (_: Exception) {
+        }
+        wifiLock = null
+
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Exception) {
+        }
+        wakeLock = null
     }
 
     private fun createNotificationChannel() {
