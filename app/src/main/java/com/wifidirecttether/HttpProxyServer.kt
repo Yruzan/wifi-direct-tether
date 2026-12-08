@@ -3,6 +3,8 @@ package com.wifidirecttether
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -42,6 +44,13 @@ class HttpProxyServer(
             while (running && !server.isClosed) {
                 try {
                     val client = server.accept()
+                    if (!isAllowedClient(client.inetAddress)) {
+                        try {
+                            client.close()
+                        } catch (_: Exception) {
+                        }
+                        continue
+                    }
                     pool.execute { handleClient(client) }
                 } catch (_: Exception) {
                     if (!running) break
@@ -111,15 +120,22 @@ class HttpProxyServer(
         }
 
         try {
+            val safeTarget = resolveSafeTarget(host, targetPort)
             Socket().use { upstream ->
                 upstream.tcpNoDelay = true
                 upstream.soTimeout = 60_000
-                upstream.connect(InetSocketAddress(host, targetPort), 15_000)
+                upstream.connect(safeTarget, 15_000)
 
                 clientOut.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
                 clientOut.flush()
 
                 relayBidirectional(clientSocket, clientIn, clientOut, upstream)
+            }
+        } catch (_: SecurityException) {
+            try {
+                clientOut.write("HTTP/1.1 403 Forbidden\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+                clientOut.flush()
+            } catch (_: Exception) {
             }
         } catch (_: Exception) {
             try {
@@ -176,16 +192,23 @@ class HttpProxyServer(
         }
 
         try {
+            val safeTarget = resolveSafeTarget(host, targetPort)
             Socket().use { upstream ->
                 upstream.tcpNoDelay = true
                 upstream.soTimeout = 60_000
-                upstream.connect(InetSocketAddress(host, targetPort), 15_000)
+                upstream.connect(safeTarget, 15_000)
 
                 val upOut = upstream.getOutputStream()
                 upOut.write(rebuiltRequest.toByteArray(Charsets.ISO_8859_1))
                 upOut.flush()
 
                 relayBidirectional(clientSocket, clientIn, clientOut, upstream)
+            }
+        } catch (_: SecurityException) {
+            try {
+                clientOut.write("HTTP/1.1 403 Forbidden\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+                clientOut.flush()
+            } catch (_: Exception) {
             }
         } catch (_: Exception) {
             try {
@@ -255,5 +278,45 @@ class HttpProxyServer(
             }
         }
         return null
+    }
+
+    private fun isAllowedClient(address: InetAddress?): Boolean {
+        if (address == null) return false
+        if (address.isLoopbackAddress) return true
+        if (address is Inet4Address) {
+            val b = address.address
+            val o1 = b[0].toInt() and 0xFF
+            val o2 = b[1].toInt() and 0xFF
+            val o3 = b[2].toInt() and 0xFF
+            if (o1 == 192 && o2 == 168 && o3 == 49) return true
+        }
+        return false
+    }
+
+    private fun resolveSafeTarget(host: String, targetPort: Int): InetSocketAddress {
+        if (targetPort !in 1..65535) throw SecurityException("Invalid port")
+        val addresses = InetAddress.getAllByName(host)
+        val safe = addresses.firstOrNull { addr -> !isBlockedTarget(addr) }
+            ?: throw SecurityException("Blocked target address")
+        return InetSocketAddress(safe, targetPort)
+    }
+
+    private fun isBlockedTarget(addr: InetAddress): Boolean {
+        if (addr.isLoopbackAddress ||
+            addr.isAnyLocalAddress ||
+            addr.isLinkLocalAddress ||
+            addr.isMulticastAddress
+        ) {
+            return true
+        }
+        if (addr is Inet4Address) {
+            val b = addr.address
+            val o1 = b[0].toInt() and 0xFF
+            val o2 = b[1].toInt() and 0xFF
+            val o3 = b[2].toInt() and 0xFF
+            val o4 = b[3].toInt() and 0xFF
+            if (o1 == 192 && o2 == 168 && o3 == 49 && o4 == 1) return true
+        }
+        return false
     }
 }
